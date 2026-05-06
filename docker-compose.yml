@@ -1,0 +1,60 @@
+version: '3.8'
+
+services:
+  # 1. 数据库服务
+  db:
+    image: postgres:15-alpine
+    container_name: chainscan-db
+    restart: always
+    environment:
+      POSTGRES_USER: chainscan
+      POSTGRES_PASSWORD: Dly20160607
+      POSTGRES_DB: chainscan_main
+    volumes:
+       - /NVME2/postgres_data:/var/lib/postgresql/data
+    ports:
+      - "15432:5432"
+
+  # 2. Redis 服务
+  redis:
+    image: redis:7-alpine
+    container_name: chainscan-redis
+    restart: always
+    command: redis-server --requirepass Dly20160607
+    ports:
+      - "16379:6379"
+
+  # 3. 合约验证器 (之前部署过的那个)
+  verifier:
+    image: ghcr.io/blockscout/smart-contract-verifier:latest
+    container_name: sc-verifier
+    environment:
+      - SMART_CONTRACT_VERIFIER__SERVER__HTTP__ENABLED=true
+      - SMART_CONTRACT_VERIFIER__SERVER__HTTP__ADDR=0.0.0.0:8050
+      - SMART_CONTRACT_VERIFIER__SOLIDITY__ENABLED=true
+      - SMART_CONTRACT_VERIFIER__SOLIDITY__COMPILERS_DIR=/data/solidity-compilers
+    volumes:
+      - ./compilers:/data/solidity-compilers
+    # 权限修复：确保容器能写挂载目录
+    user: root 
+
+  # 4. Go 后端 API & 扫描器
+  app:
+    build: .
+    container_name: chainscan-backend
+    restart: always
+    depends_on:
+      - db
+      - redis
+      - verifier
+    environment:
+      # 关键：这里直接用服务名通信，不需要写 IP
+      - DB_HOST=db
+      - DB_USER=chainscan
+      - DB_PASS=Dly20160607
+      - REDIS_ADDR=redis:6379
+      - REDIS_DB=0
+      - REDIS_PASS=Dly20160607
+      - VERIFIER_URL=http://192.168.1.204:18050
+    ports:
+      - "18082:8080"

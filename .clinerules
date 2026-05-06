@@ -1,0 +1,416 @@
+# .clinerules - chainscan-backend-evm 项目规范
+
+## 项目概述
+**chainscan-backend-evm** 是一个基于 Go 语言的多链区块链数据扫描框架，支持 EVM、SVM、Cosmos、Tron 四种区块链类型的数据同步。
+
+## 技术栈分析
+- **编程语言**: Go 1.24.4
+- **主要依赖**:
+  - `github.com/ethereum/go-ethereum` - EVM 链交互
+  - `gorm.io/gorm` + PostgreSQL 驱动 - 数据库 ORM
+  - `github.com/gin-gonic/gin` - HTTP API 框架
+- **数据库**: PostgreSQL (使用 Schema 隔离不同链的数据)
+
+## 代码规范
+
+### 1. 项目结构规范
+```
+chainscan-backend-evm/
+├── cmd/                    # 应用程序入口
+│   └── main.go            # 主程序入口
+├── internal/              # 内部包（外部不可导入）
+│   ├── api/               # HTTP API 层
+│   ├── blockchain/        # 区块链业务逻辑
+│   │   ├── scanner/       # 扫描器模块
+│   │   ├── repository.go  # 数据仓库层
+│   │   ├── service.go     # 服务层
+│   │   └── handler.go     # 业务处理器
+│   ├── common/            # 公共组件
+│   │   └── database/      # 数据库连接
+│   └── model/             # 数据模型
+├── configs/               # 配置文件
+├── go.mod                 # Go 模块定义
+└── go.sum                 # 依赖校验
+```
+
+**教学模式说明**: 
+这种分层架构遵循了 Go 项目的标准实践。`internal` 目录确保内部代码不会被外部项目导入，这是 Go 1.4+ 引入的重要特性，用于保护项目的内部实现细节。`cmd` 目录存放可执行文件入口，这是 Go 社区广泛接受的最佳实践。
+
+### 2. 命名规范
+- **包名**: 使用小写单数名词，如 `scanner`、`model`、`database`
+- **文件名**: 使用蛇形命名法，如 `evm_worker.go`、`chain_config.go`
+- **结构体**: 使用大驼峰命名法，如 `ScannerManager`、`ChainConfig`
+- **方法/函数**: 使用小驼峰命名法，如 `StartAll()`、`syncBlock()`
+- **常量**: 使用全大写蛇形命名法，如 `MAX_RETRY_COUNT`
+- **私有标识符**: 以小写字母开头，如 `start()`、`db *gorm.DB`
+
+**教学模式说明**: 
+Go 语言的命名约定有其独特之处。包级别的可见性由首字母大小写决定：大写字母开头表示公开（exported），小写字母开头表示私有（unexported）。这种设计简化了访问控制，无需像其他语言那样使用 `public`/`private` 关键字。
+
+### 3. 错误处理规范
+```go
+// 正确示例：错误处理应该立即处理，不要忽略
+if err := w.syncBlock(ctx, client, currentHeight); err != nil {
+    log.Printf("[%d]同步区块%d失败:%v", w.ChainID, currentHeight, err)
+    time.Sleep(2 * time.Second)
+    continue
+}
+
+// 错误应该包含上下文信息
+return fmt.Errorf("初始化链 %d 的schema失败: %w", chainID, err)
+```
+
+**教学模式说明**: 
+Go 采用显式错误处理而非异常机制。这种设计强制开发者思考每个可能失败的操作。`fmt.Errorf` 的 `%w` 动词用于包装错误，保留原始错误的堆栈信息，便于调试。错误应该始终包含足够的上下文信息，以便定位问题。
+
+### 4. 并发安全规范
+```go
+// 使用 sync.Mutex 保护共享资源
+type ScannerManager struct {
+    mu      sync.Mutex
+    workers map[int]context.CancelFunc
+}
+
+func (m *ScannerManager) AddAndStart(ctx context.Context, cfg model.ChainConfig) error {
+    m.mu.Lock()
+    defer m.mu.Unlock()  // 确保锁一定会被释放
+    // ... 操作共享资源
+}
+```
+
+**教学模式说明**: 
+Go 的并发模型基于 goroutine 和 channel。当多个 goroutine 访问共享资源时，必须使用同步原语（如 `sync.Mutex`）。`defer m.mu.Unlock()` 是 Go 的惯用法，确保即使在函数提前返回或发生 panic 时，锁也能被正确释放，避免死锁。
+
+### 5. 上下文使用规范
+```go
+// 正确使用 context 进行超时控制和取消
+func (w *EVMWorker) Start(ctx context.Context) {
+    for {
+        select {
+        case <-ctx.Done():  // 监听取消信号
+            return
+        default:
+            // 执行任务
+        }
+    }
+}
+```
+
+**教学模式说明**: 
+`context.Context` 是 Go 并发编程的核心抽象，用于传递截止时间、取消信号和请求范围的值。在长时间运行的任务中，必须监听 `ctx.Done()` 通道，以便在上级调用者取消时能够优雅退出，避免资源泄漏。
+
+### 6. 数据库操作规范
+```go
+// 使用 GORM 进行数据库操作时，注意错误处理和事务
+func (m *ScannerManager) initSchema(chainID int) error {
+    schemaName := fmt.Sprintf("chain_%d", chainID)
+    // 创建 Schema
+    if err := m.db.Exec(fmt.Sprintf("CREATE SCHEMA IF NOT EXISTS %s", schemaName)).Error; err != nil {
+        return err
+    }
+    // 自动迁移表结构
+    return m.db.AutoMigrate(&model.Block{}, &model.Transaction{})
+}
+```
+
+**教学模式说明**: 
+GORM 是 Go 中最流行的 ORM 框架。`AutoMigrate` 会自动创建或更新表结构，但在生产环境中应该谨慎使用，建议使用数据库迁移工具（如 golang-migrate）。每个链使用独立 Schema 的设计实现了数据隔离，这是多租户架构的常见模式。
+
+### 7. 日志规范
+```go
+// 结构化日志，包含足够的上下文信息
+log.Printf("[%d]扫描器已启动，目标:%s", w.ChainID, w.RPC)
+log.Printf("[Manager] 成功动态启动链扫描: %s (ID: %d)", cfg.Name, cfg.ID)
+```
+
+**教学模式说明**: 
+Go 标准库的 `log` 包简单但功能有限。对于生产环境，建议使用结构化日志库如 `zap` 或 `logrus`，它们支持日志级别、结构化字段和多种输出格式。日志中应该包含足够的上下文信息（如链 ID），便于问题追踪。
+
+### 8. 配置管理规范
+```go
+// 硬编码配置应该避免，使用环境变量或配置文件
+database.InitDB("192.168.1.222", 5432, "wormhole", "Dly20160607", "vaa_store")
+```
+
+**教学模式说明**: 
+当前代码中硬编码了数据库连接信息，这是不安全且不灵活的。应该使用环境变量或配置文件。Go 社区推荐使用 `viper` 或 `koanf` 进行配置管理。敏感信息（如密码）应该使用环境变量或密钥管理服务。
+
+### 9. API 设计规范
+```go
+// 使用 Gin 框架时，添加中间件处理异常
+r := gin.New()
+r.Use(gin.Logger())    // 访问日志
+r.Use(gin.Recovery())  // 防止 panic 导致程序崩溃
+
+// 统一的响应格式
+type APIResponse struct {
+    Status  string      `json:"status"`
+    Data    interface{} `json:"data,omitempty"`
+    Message string      `json:"message,omitempty"`
+}
+```
+
+**教学模式说明**: 
+Gin 是高性能的 Go Web 框架。`gin.Recovery()` 中间件至关重要，它能捕获 panic 并返回 500 错误，而不是让整个程序崩溃。统一的响应格式有助于前端处理，也便于 API 文档的生成和维护。
+
+### 10. 测试规范
+```go
+// 单元测试应该放在 _test.go 文件中
+// 使用 Go 标准 testing 包
+func TestEVMWorker_Start(t *testing.T) {
+    // 测试代码
+}
+
+// 集成测试应该使用 build tag 隔离
+// go test -tags=integration ./...
+```
+
+**教学模式说明**: 
+Go 的测试框架简单而强大。测试文件以 `_test.go` 结尾，测试函数以 `Test` 开头。使用 `t.Run()` 可以创建子测试。对于需要外部依赖（如数据库）的集成测试，可以使用 build tag 来隔离，避免单元测试被污染。
+
+## 开发工作流
+
+### 1. 代码格式化
+```bash
+# 使用 gofmt 格式化代码
+gofmt -w .
+
+# 使用 goimports 自动整理导入
+goimports -w .
+```
+
+**教学模式说明**: 
+`gofmt` 是 Go 官方代码格式化工具，强制执行统一的代码风格。`goimports` 在 `gofmt` 基础上增加了自动添加/删除未使用的导入包功能。这些工具应该集成到编辑器的保存时自动执行或 CI/CD 流水线中。
+
+### 2. 代码质量检查
+```bash
+# 使用 golangci-lint 进行静态分析
+golangci-lint run ./...
+
+# 使用 go vet 检查常见错误
+go vet ./...
+```
+
+**教学模式说明**: 
+`go vet` 是 Go 官方工具，用于检查代码中的常见错误（如格式字符串不匹配）。`golangci-lint` 集成了多个 linter，提供更全面的代码质量检查。这些检查应该在提交代码前运行，确保代码质量。
+
+### 3. 依赖管理
+```bash
+# 添加新依赖
+go get github.com/example/new-package
+
+# 整理 go.mod 和 go.sum
+go mod tidy
+
+# 验证依赖完整性
+go mod verify
+```
+
+**教学模式说明**: 
+Go Modules 是 Go 1.11+ 的官方依赖管理系统。`go mod tidy` 会自动添加缺失的依赖并删除未使用的依赖，保持 `go.mod` 文件的整洁。`go.sum` 文件包含依赖的校验和，用于验证下载的依赖是否被篡改。
+
+### 4. 构建和部署
+```bash
+# 构建可执行文件
+go build -o chainscan-backend ./cmd/main.go
+
+# 交叉编译（Linux）
+GOOS=linux GOARCH=amd64 go build -o chainscan-backend-linux ./cmd/main.go
+
+# 使用 upx 压缩二进制文件（可选）
+upx --best chainscan-backend
+```
+
+**教学模式说明**: 
+Go 的交叉编译能力非常强大，只需设置 `GOOS` 和 `GOARCH` 环境变量即可编译不同平台的二进制文件。这使得部署变得简单，无需在目标环境安装 Go 运行时。`upx` 可以进一步压缩二进制文件大小。
+
+## 多链扩展开发指南
+
+### 1. 添加新链类型的工作器
+```go
+// 1. 在 ChainConfig 中添加新的 ChainSeries 值
+// 2. 实现对应的 Worker 接口
+type SVMWorker struct {
+    ChainID int
+    RPC     string
+    Repo    *blockchain.Repository
+}
+
+// 3. 在工厂函数中添加 case 分支
+func CreateWorker(config model.ChainConfig, repo *blockchain.Repository) (ChainScanner, error) {
+    switch config.ChainSeries {
+    case "EVM":
+        return NewEVMWorker(config.ID, config.RPC, repo), nil
+    case "SVM":
+        return NewSVMWorker(config.ID, config.RPC, repo), nil
+    // ... 其他链类型
+    }
+}
+```
+
+**教学模式说明**: 
+这种工厂模式遵循开闭原则（对扩展开放，对修改封闭）。添加新的链类型时，只需实现新的 Worker 结构体和工厂函数中的 case 分支，不需要修改现有的扫描管理器代码。这是面向对象设计原则在 Go 中的实践。
+
+### 2. 链特定数据模型
+```go
+// 使用嵌入（embedding）实现链特定扩展
+type BaseBlock struct {
+    ChainID    int
+    Height     uint64
+    Hash       string
+    Timestamp  time.Time
+}
+
+type EVMBlock struct {
+    BaseBlock
+    GasLimit   string
+    GasUsed    string
+    BaseFee    string
+}
+
+type SVMBlock struct {
+    BaseBlock
+    Slot       uint64
+    Leader     string
+    Rewards    string
+}
+```
+
+**教学模式说明**: 
+Go 不支持传统的继承，但通过结构体嵌入（embedding）可以实现类似的效果。这种方式比继承更灵活，避免了继承层次过深的问题。每个链类型可以有自己特定的字段，同时共享通用的基础字段。
+
+## 性能优化指南
+
+### 1. 数据库批量操作
+```go
+// 避免 N+1 查询，使用批量插入
+func (r *Repository) SaveBlock(block *model.Block, txs []model.Transaction) error {
+    return r.db.Transaction(func(tx *gorm.DB) error {
+        if err := tx.Create(block).Error; err != nil {
+            return err
+        }
+        if len(txs) > 0 {
+            if err := tx.CreateInBatches(txs, 100).Error; err != nil {
+                return err
+            }
+        }
+        return nil
+    })
+}
+```
+
+**教学模式说明**: 
+数据库事务和批量操作是性能优化的关键。GORM 的 `CreateInBatches` 可以将大量记录分批插入，减少数据库往返次数。使用事务确保数据一致性，要么全部成功，要么全部回滚。
+
+### 2. 连接池配置
+```go
+// 配置数据库连接池
+sqlDB, err := db.DB()
+if err != nil {
+    return err
+}
+sqlDB.SetMaxIdleConns(10)     // 最大空闲连接数
+sqlDB.SetMaxOpenConns(100)    // 最大打开连接数
+sqlDB.SetConnMaxLifetime(time.Hour)  // 连接最大生命周期
+```
+
+**教学模式说明**: 
+数据库连接池配置对性能有重大影响。`MaxIdleConns` 应该根据并发需求设置，太大会浪费资源，太小会导致频繁创建连接。`ConnMaxLifetime` 可以防止长时间不使用的连接出现问题。
+
+### 3. 内存管理
+```go
+// 使用 sync.Pool 重用对象，减少 GC 压力
+var blockPool = sync.Pool{
+    New: func() interface{} {
+        return &model.Block{}
+    },
+}
+
+func getBlock() *model.Block {
+    return blockPool.Get().(*model.Block)
+}
+
+func putBlock(block *model.Block) {
+    block.Reset()  // 重置字段
+    blockPool.Put(block)
+}
+```
+
+**教学模式说明**: 
+Go 的垃圾回收器（GC）性能很好，但在高并发场景下，频繁创建和销毁对象仍会导致 GC 压力。`sync.Pool` 可以缓存和重用对象，显著减少内存分配。但要注意，从 Pool 取出的对象状态是不确定的，需要重置后再使用。
+
+## 安全最佳实践
+
+### 1. 输入验证
+```go
+// 验证 RPC URL 格式
+func validateRPCURL(url string) error {
+    if !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
+        return errors.New("RPC URL 必须以 http:// 或 https:// 开头")
+    }
+    if _, err := url.Parse(url); err != nil {
+        return fmt.Errorf("无效的 RPC URL: %w", err)
+    }
+    return nil
+}
+```
+
+**教学模式说明**: 
+永远不要信任外部输入。所有来自用户或配置文件的输入都应该验证。URL 验证可以防止 SSRF（服务器端请求伪造）攻击。Go 标准库的 `url.Parse` 提供了完整的 URL 解析和验证功能。
+
+### 2. 敏感信息保护
+```go
+// 使用环境变量存储敏感信息
+dbHost := os.Getenv("DB_HOST")
+dbPort := os.Getenv("DB_PORT")
+dbUser := os.Getenv("DB_USER")
+dbPassword := os.Getenv("DB_PASSWORD")  // 从环境变量读取，而不是硬编码
+```
+
+**教学模式说明**: 
+硬编码的密码和密钥是安全漏洞。应该使用环境变量、配置文件（不提交到版本控制）或密钥管理服务。在 Docker 环境中，可以使用 secrets；在 Kubernetes 中，可以使用 ConfigMap 和 Secret。
+
+### 3. 速率限制
+```go
+// 使用 golang.org/x/time/rate 进行速率限制
+limiter := rate.NewLimiter(rate.Every(time.Second), 10)  // 每秒最多10个请求
+
+func makeRequest(ctx context.Context) error {
+    if err := limiter.Wait(ctx); err != nil {
+        return err
+    }
+    // 执行请求
+}
+```
+
+**教学模式说明**: 
+对第三方 API（如区块链 RPC 节点）的调用应该实施速率限制，避免被对方限制或封禁。`golang.org/x/time/rate` 提供了令牌桶算法的实现，是 Go 社区标准的速率限制方案。
+
+## 监控和可观测性
+
+### 1. 健康检查端点
+```go
+// 添加健康检查端点
+r.GET("/health", func(c *gin.Context) {
+    // 检查数据库连接
+    if err := database.DB.Exec("SELECT 1").Error; err != nil {
+        c.JSON(503, gin.H{"status": "unhealthy", "error": err.Error()})
+        return
+    }
+    c.JSON(200, gin.H{"status": "healthy"})
+})
+
+// 添加就绪检查端点
+r.GET("/ready", func(c *gin.Context) {
+    // 检查所有工作器状态
+    c.JSON(200, gin.H{"status": "ready", "workers": len(manager.workers)})
+})
+```
+
+**教学模式说明**: 
+健康检查端点是云原生应用的基本要求。Kubernetes 等容器编排平台依赖这些端点来判断容器是否健康，是否应该接收流量。健康检查应该验证所有关键依赖（如数据库、外部服务）。
+
+### 2. 指标收集
+```go
+// 使用 Prometheus 收集指标
+import "github.com/prometheus/client_golang/p
